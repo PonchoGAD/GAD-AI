@@ -1,0 +1,6 @@
+{
+  "watch": ["./"],
+  "ext": "ts,md",
+  "ignore": ["dist"],
+  "exec": "node -r ts-node/register ./server.ts"
+}
