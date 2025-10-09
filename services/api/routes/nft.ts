@@ -1,79 +1,239 @@
-import { Router } from "express";
+import { Router, Request, Response } from "express";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import { openai, jsonResponse } from "@gad/core";
 import { NFTRenderResponse } from "@gad/types";
+import { toFile } from "openai/uploads";
 
-const router = Router();
+const router: Router = Router();
+
 const system = fs.readFileSync(
   path.join(__dirname, "../../..", "packages/prompts/nft.system.md"),
   "utf8"
 );
 
-// Step 1: get structured render spec
-router.post("/spec", async (req, res) => {
-  const {
-    prompt,
-    style = "Dark-Tech",
-    size = "1080x1920",
-    background = "transparent",
-    c2pa = false
-  } = req.body ?? {};
+// Allowed size unions per OpenAI typings
+type GenSize =
+  | "auto"
+  | "256x256"
+  | "512x512"
+  | "1024x1024"
+  | "1536x1024"
+  | "1024x1536"
+  | "1792x1024"
+  | "1024x1792";
+
+type EditSize =
+  | "auto"
+  | "256x256"
+  | "512x512"
+  | "1024x1024"
+  | "1536x1024"
+  | "1024x1536";
+
+const GEN_SIZES = new Set<GenSize>([
+  "auto","256x256","512x512","1024x1024","1536x1024","1024x1536","1792x1024","1024x1792",
+]);
+const EDIT_SIZES = new Set<EditSize>(["auto","256x256","512x512","1024x1024","1536x1024","1024x1536"]);
+
+function normalizeGenSize(input?: string): GenSize {
+  const s = (input ?? "").trim() as GenSize;
+  return GEN_SIZES.has(s) ? s : "1024x1024";
+}
+function normalizeEditSize(input?: string): EditSize {
+  const s = (input ?? "").trim() as EditSize;
+  return EDIT_SIZES.has(s) ? s : "1024x1024";
+}
+
+/** Ensure folder exists */
+async function ensureDir(dir: string) {
+  await fsp.mkdir(dir, { recursive: true });
+}
+function getOutDir() {
+  return process.env.OUTPUT_DIR || path.resolve(process.cwd(), "output", "images");
+}
+
+/** Save base64 PNG/JPEG to disk; returns saved path */
+async function saveBase64Image(b64: string, baseName: string): Promise<string> {
+  const outDir = getOutDir();
+  await ensureDir(outDir);
+
+  const cleaned = b64.includes(",") ? b64.split(",").pop()! : b64;
+  const buf = Buffer.from(cleaned, "base64");
+
+  const ts = new Date().toISOString().replace(/[:.]/g, "-");
+  const filePath = path.join(outDir, `${baseName}-${ts}.png`);
+  await fsp.writeFile(filePath, buf);
+  return filePath;
+}
+
+/** Download image from URL to disk; returns saved path */
+async function saveImageFromUrl(url: string, baseName: string): Promise<string> {
+  const outDir = getOutDir();
+  await ensureDir(outDir);
+
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Download failed: ${res.status} ${res.statusText}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+
+  const ct = res.headers.get("content-type") || "";
+  const ext = ct.includes("png") ? "png" : ct.includes("jpeg") || ct.includes("jpg") ? "jpg" : "png";
+  const ts = new Date().toISOString().replace(/[:.]/g, "-");
+  const filePath = path.join(outDir, `${baseName}-${ts}.${ext}`);
+  await fsp.writeFile(filePath, buf);
+  return filePath;
+}
+
+/**
+ * Convert input to Uploadable for OpenAI SDK (Node):
+ * - remote URL -> FileLike via toFile(Buffer, name, { type })
+ * - data URL   -> FileLike via toFile(Buffer, name, { type })
+ * - local path -> fs.ReadStream
+ * - raw base64 -> FileLike via toFile(Buffer, name, { type })
+ */
+async function toUploadableFile(input: string, defaultName: string): Promise<any> {
+  // Remote URL
+  if (/^https?:\/\//i.test(input)) {
+    const r = await fetch(input);
+    if (!r.ok) throw new Error(`Fetch failed: ${r.status} ${r.statusText}`);
+    const ab = await r.arrayBuffer();
+    const type = r.headers.get("content-type") || "application/octet-stream";
+    return await toFile(Buffer.from(ab), defaultName, { type });
+  }
+
+  // Data URL
+  if (/^data:/i.test(input)) {
+    const [meta, b64] = input.split(",", 2);
+    const type = (meta.match(/data:([^;]+);/) || [,"application/octet-stream"])[1];
+    const buf = Buffer.from(b64, "base64");
+    return await toFile(buf, defaultName, { type });
+  }
+
+  // Local file path
+  if (fs.existsSync(input)) {
+    return fs.createReadStream(input);
+  }
+
+  // Raw base64
+  try {
+    const buf = Buffer.from(input, "base64");
+    return await toFile(buf, defaultName, { type: "application/octet-stream" });
+  } catch {
+    throw new Error("Unsupported image input format");
+  }
+}
+
+// -------------------- SPEC --------------------
+router.post("/spec", async (req: Request, res: Response) => {
+  const { prompt, style = "Dark-Tech", size = "1080x1920", background = "transparent", c2pa = false } =
+    (req.body ?? {}) as {
+      prompt?: string;
+      style?: "Dark-Tech" | "Aurora" | "Golden Balance";
+      size?: string;
+      background?: string;
+      c2pa?: boolean;
+    };
 
   try {
     const spec = await jsonResponse<NFTRenderResponse>({
       system,
       user: `Prompt: ${prompt}\nStyle: ${style}\nSize: ${size}\nBackground: ${background}\nC2PA: ${c2pa}`,
-      model: "gpt-4o-mini"
+      model: "gpt-4o-mini",
     });
     res.json(spec);
   } catch (e: any) {
+    if (process.env.OPENAI_MOCK === "1" || String(e?.message || "").includes("quota")) {
+      const mock: NFTRenderResponse = {
+        style: (style as any) || "Golden Balance",
+        prompt: `${prompt ?? "Golden coin with soft inner glow"}. Premium, minimal, centered subject.`,
+        size: "1024x1024",
+        background: background || "transparent",
+        layers: ["coin","aura","glow"],
+        c2pa: !!c2pa
+      };
+      return res.json(mock);
+    }
     res.status(500).json({ error: "Spec generation failed", detail: e?.message });
   }
 });
 
-// Step 2: generate an image
-router.post("/generate", async (req, res) => {
-  const { prompt, style = "Dark-Tech", size = "1080x1920" } = req.body ?? {};
+// -------------------- GENERATE --------------------
+router.post("/generate", async (req: Request, res: Response) => {
+  const { prompt, style = "Dark-Tech", size } = (req.body ?? {}) as {
+    prompt?: string; style?: "Dark-Tech" | "Aurora" | "Golden Balance"; size?: string;
+  };
 
   try {
     const result = await openai.images.generate({
       model: "gpt-image-1",
-      prompt: `${prompt}. ${style} style. Premium, clean composition, crisp focal point.`,
-      size
+      prompt: `${prompt ?? ""}. ${style} style. Premium, clean composition, crisp focal point.`,
+      size: normalizeGenSize(size)
     });
 
-    const url = (result as any).data?.[0]?.url;
-    if (!url) return res.status(500).json({ error: "No image URL returned" });
-    res.json({ url });
+    const item = (result as any).data?.[0];
+    const b64 = item?.b64_json as string | undefined;
+    const url = item?.url as string | undefined;
+
+    if (b64) {
+      const savedPath = await saveBase64Image(b64, "nft-generate");
+      return res.json({ savedPath, response: "b64_json" });
+    }
+    if (url) {
+      const savedPath = await saveImageFromUrl(url, "nft-generate");
+      return res.json({ url, savedPath, response: "url" });
+    }
+    return res.status(500).json({ error: "No image from model (no b64_json or url)" });
   } catch (e: any) {
+    if (process.env.OPENAI_MOCK === "1" || String(e?.message || "").includes("quota")) {
+      const url = "https://picsum.photos/1024";
+      const savedPath = await saveImageFromUrl(url, "nft-generate-mock");
+      return res.json({ url, savedPath, mock: true });
+    }
     res.status(500).json({ error: "Image generation failed", detail: e?.message });
   }
 });
 
-// Step 3: edit with mask (transparent background, etc.)
-router.post("/edit", async (req, res) => {
-  const { baseUrl, maskUrl, prompt, size = "1080x1920" } = req.body ?? {};
-  if (!baseUrl || !maskUrl) {
-    return res.status(400).json({ error: "baseUrl and maskUrl are required" });
-    }
+// -------------------- EDIT --------------------
+router.post("/edit", async (req: Request, res: Response) => {
+  const { baseUrl, maskUrl, prompt, size } = (req.body ?? {}) as {
+    baseUrl?: string; maskUrl?: string; prompt?: string; size?: string;
+  };
+  if (!baseUrl || !maskUrl) return res.status(400).json({ error: "baseUrl and maskUrl are required" });
 
   try {
-    // NOTE: openai.images.edit (NOT edits)
+    const imageFile = await toUploadableFile(baseUrl, "image.png");
+    const maskFile  = await toUploadableFile(maskUrl,  "mask.png");
+
     const edited = await openai.images.edit({
       model: "gpt-image-1",
-      image: baseUrl,
-      mask: maskUrl,
-      prompt,
-      size
+      image: imageFile as any,
+      mask: maskFile as any,
+      prompt: prompt ?? "",
+      size: normalizeEditSize(size)
     });
 
-    const url = (edited as any).data?.[0]?.url;
-    if (!url) return res.status(500).json({ error: "No edited image URL returned" });
-    res.json({ url });
+    const item = (edited as any).data?.[0];
+    const b64 = item?.b64_json as string | undefined;
+    const url = item?.url as string | undefined;
+
+    if (b64) {
+      const savedPath = await saveBase64Image(b64, "nft-edit");
+      return res.json({ savedPath, response: "b64_json" });
+    }
+    if (url) {
+      const savedPath = await saveImageFromUrl(url, "nft-edit");
+      return res.json({ url, savedPath, response: "url" });
+    }
+    return res.status(500).json({ error: "No edited image from model" });
   } catch (e: any) {
+    if (process.env.OPENAI_MOCK === "1" || String(e?.message || "").includes("quota")) {
+      const url = "https://picsum.photos/1024";
+      const savedPath = await saveImageFromUrl(url, "nft-edit-mock");
+      return res.json({ url, savedPath, mock: true });
+    }
     res.status(500).json({ error: "Image edit failed", detail: e?.message });
   }
 });
 
-export default Router().use("/", router);
+export default router;

@@ -11,5 +11,9 @@
     "dev:api": "pnpm --filter @gad/services-api dev",
     "build": "pnpm --filter @gad/core build && pnpm --filter @gad/types build && pnpm --filter @gad/services-api build",
     "start:api": "pnpm --filter @gad/services-api start"
+  },
+  "devDependencies": {
+    "@types/node": "^24.7.0",
+    "typescript": "^5.9.3"
   }
 }

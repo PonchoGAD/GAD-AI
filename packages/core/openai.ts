@@ -1,57 +1,76 @@
 import OpenAI from "openai";
 
 export const openai = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY
+  apiKey: process.env.OPENAI_API_KEY,
 });
 
-/**
- * Ask the Responses API and return plain text.
- * No structured forcing here; caller decides how to parse.
- */
-export async function textResponse(args: {
-  model?: string;
+type JsonResponseParams = {
   system: string;
   user: string;
-}) {
-  const { model = "gpt-4o-mini", system, user } = args;
+  model?: string;
+  temperature?: number;
+};
 
-  const resp = await openai.responses.create({
-    model,
-    input: [
-      { role: "system", content: system },
-      { role: "user", content: user }
-    ]
-  });
+/** Extract the first top-level JSON object from a string and parse it safely. */
+function extractAndParseJSON<T = unknown>(raw: string): T {
+  if (!raw) throw new Error("Empty model output");
 
-  // Prefer the helper, fallback to deep path if needed
-  return resp.output_text ?? ((resp as any).output?.[0]?.content?.[0]?.text ?? "");
+  // 1) strip code fences ```json ... ``` / ``` ... ```
+  let text = raw.trim();
+  const fence = /^```(?:json)?\s*([\s\S]*?)\s*```$/i;
+  const m = text.match(fence);
+  if (m) text = m[1].trim();
+
+  // 2) if still has extra prose, try to slice first {...} balanced block
+  if (!text.trim().startsWith("{")) {
+    const first = text.indexOf("{");
+    const last = text.lastIndexOf("}");
+    if (first >= 0 && last > first) {
+      text = text.slice(first, last + 1);
+    }
+  }
+
+  // 3) final parse
+  try {
+    return JSON.parse(text) as T;
+  } catch (e) {
+    // try mild cleanup of trailing commas
+    const cleaned = text
+      .replace(/,\s*}/g, "}")
+      .replace(/,\s*]/g, "]");
+    return JSON.parse(cleaned) as T;
+  }
 }
 
 /**
- * Ask the Responses API and try to parse JSON from its output.
- * We DO NOT use response_format to avoid SDK type errors;
- * instead we parse what's returned.
+ * Ask a model for STRICT JSON. Robust against fences/extra prose.
+ * Uses Chat Completions for maximum compatibility.
  */
-export async function jsonResponse<TExpected extends object = object>(args: {
-  model?: string;
-  system: string;
-  user: string;
-}) {
-  const { model = "gpt-4o-mini", system, user } = args;
+export async function jsonResponse<T = unknown>({
+  system,
+  user,
+  model = "gpt-4o-mini",
+  temperature = 0.2,
+}: JsonResponseParams): Promise<T> {
+  const sys = [
+    system.trim(),
+    "",
+    "Return ONLY a single valid JSON object.",
+    "Do NOT include code fences, Markdown, comments, or any extra text.",
+  ].join("\n");
 
-  const resp = await openai.responses.create({
+  const resp = await openai.chat.completions.create({
     model,
-    input: [
-      { role: "system", content: system },
-      { role: "user", content: user }
-    ]
+    temperature,
+    messages: [
+      { role: "system", content: sys },
+      { role: "user", content: user },
+    ],
   });
 
-  const raw = resp.output_text ?? ((resp as any).output?.[0]?.content?.[0]?.text ?? "{}");
-  try {
-    return JSON.parse(raw) as TExpected;
-  } catch {
-    // if not valid JSON, wrap into a default envelope
-    return { error: "Invalid JSON", raw } as unknown as TExpected;
-  }
+  const text =
+    resp.choices?.[0]?.message?.content ??
+    "";
+
+  return extractAndParseJSON<T>(text);
 }
