@@ -5,6 +5,10 @@ import path from "node:path";
 import { openai, jsonResponse } from "@gad/core";
 import { NFTRenderResponse } from "@gad/types";
 import { toFile } from "openai/uploads";
+import { ipfsUploadBuffer, ipfsPinJSON } from "../storage/ipfs";
+
+// 👇 NEW: blockchain helpers
+import { mint721WithFee, readContractSummary } from "../blockchain/eth";
 
 const router: Router = Router();
 
@@ -233,6 +237,111 @@ router.post("/edit", async (req: Request, res: Response) => {
       return res.json({ url, savedPath, mock: true });
     }
     res.status(500).json({ error: "Image edit failed", detail: e?.message });
+  }
+});
+
+// -------------------- UPLOAD (to IPFS) --------------------
+router.post("/upload", async (req: Request, res: Response) => {
+  try {
+    const { url, dataUrl, base64, fileName = "asset.png", contentType = "image/png" } =
+      (req.body ?? {}) as {
+        url?: string;
+        dataUrl?: string;
+        base64?: string;
+        fileName?: string;
+        contentType?: string;
+      };
+
+    let buf: Buffer | null = null;
+
+    if (url) {
+      const r = await fetch(url);
+      if (!r.ok) throw new Error(`Fetch failed: ${r.status} ${r.statusText}`);
+      const ab = await r.arrayBuffer();
+      buf = Buffer.from(ab);
+    } else if (dataUrl) {
+      const [, b64] = dataUrl.split(",", 2);
+      if (!b64) throw new Error("Invalid dataUrl");
+      buf = Buffer.from(b64, "base64");
+    } else if (base64) {
+      buf = Buffer.from(base64, "base64");
+    } else {
+      return res.status(400).json({ error: "Provide one of: url | dataUrl | base64" });
+    }
+
+    const result = await ipfsUploadBuffer(fileName, buf!, contentType);
+    return res.status(201).json(result);
+  } catch (e: any) {
+    return res.status(500).json({ error: "Upload failed", detail: e?.message });
+  }
+});
+
+// -------------------- Pin JSON metadata to IPFS --------------------
+router.post("/pin-json", async (req: Request, res: Response) => {
+  try {
+    const { metadata, name } = (req.body ?? {}) as { metadata?: any; name?: string };
+    if (!metadata || typeof metadata !== "object") {
+      return res.status(400).json({ error: "metadata object is required" });
+    }
+    const result = await ipfsPinJSON(metadata, name || "gad-nft-metadata");
+    return res.status(201).json(result);
+  } catch (e: any) {
+    return res.status(500).json({ error: "Pin JSON failed", detail: e?.message });
+  }
+});
+
+// ==================== NEW ENDPOINTS FOR CHAIN/NFT ====================
+
+// --- GET /api/nft/config : summary for UI (fee, next token id, address, chain)
+router.get("/config", async (_req: Request, res: Response) => {
+  try {
+    const info = await readContractSummary();
+    return res.json(info);
+  } catch (e: any) {
+    return res.status(500).json({ error: "Config read failed", detail: e?.message });
+  }
+});
+
+// --- POST /api/nft/mint : mint with fee (reads fee from contract if not provided)
+router.post("/mint", async (req: Request, res: Response) => {
+  try {
+    const { to, metadataCid, tokenURI, feeWei } = (req.body ?? {}) as {
+      to?: string;
+      metadataCid?: string;
+      tokenURI?: string;
+      feeWei?: string; // optional override, string in wei
+    };
+
+    if (!to) return res.status(400).json({ error: "'to' (recipient) is required" });
+    const uri = tokenURI || (metadataCid ? `ipfs://${metadataCid}` : undefined);
+    if (!uri) return res.status(400).json({ error: "Provide tokenURI or metadataCid" });
+
+    const fee = feeWei ? BigInt(feeWei) : undefined;
+    const result = await mint721WithFee(to, uri, fee);
+
+    // optional: save to Firestore when enabled
+    if (process.env.SAVE_MINT_TO_DB === "1") {
+      try {
+        const { getFirestore } = await import("firebase-admin/firestore");
+        const db = getFirestore();
+        await db.collection("nft").doc(result.hash).set({
+          to,
+          tokenURI: uri,
+          tokenId: result.tokenId,
+          txHash: result.hash,
+          status: result.status,
+          chainId: result.chainId,
+          valueWei: result.valueSentWei,
+          createdAt: new Date().toISOString()
+        });
+      } catch (e: any) {
+        console.warn("[mint] failed to save to Firestore:", e?.message);
+      }
+    }
+
+    return res.status(201).json(result);
+  } catch (e: any) {
+    return res.status(500).json({ error: "Mint failed", detail: e?.message });
   }
 });
 
